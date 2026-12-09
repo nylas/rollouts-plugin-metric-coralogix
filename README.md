@@ -139,6 +139,8 @@ The `queryTier` parameter allows you to specify which tier to use for query exec
 - `TIER_FREQUENT_SEARCH`: For querying recent data (default)
 - `TIER_ARCHIVE`: For querying archived/historical data
 
+Each measurement has a 30-second deadline. For HTTP 429, the plugin makes up to two retries within that deadline. It honors `Retry-After` in seconds or HTTP-date format. Without a usable header, it uses exponential backoff with jitter. An exhausted retry budget or a requested delay beyond the remaining deadline returns a measurement error.
+
 ### Sample Analysis Result
 
 Coralogix Data Prime query should response like below:

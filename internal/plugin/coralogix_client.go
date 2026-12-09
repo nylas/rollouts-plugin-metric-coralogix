@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
+
+const maxRateLimitWait = 30 * time.Second
 
 type CoralogixClient struct {
 	baseUrl   string
@@ -58,18 +64,9 @@ func (c *CoralogixClient) executeQuery(ctx context.Context, query string) ([]int
 		return nil, fmt.Errorf("failed to marshal request body: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", c.baseUrl+"/api/v1/dataprime/query", bytes.NewBuffer(reqBytes))
+	resp, err := c.postQuery(ctx, reqBytes)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to execute request: %w", err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
@@ -111,4 +108,59 @@ func (c *CoralogixClient) executeQuery(ctx context.Context, query string) ([]int
 	fmt.Printf("Coralogix query results: %+v\n", results)
 
 	return results, nil
+}
+
+// postQuery replays only rate-limited, read-only queries. All attempts share the measurement deadline.
+func (c *CoralogixClient) postQuery(ctx context.Context, payload []byte) (*http.Response, error) {
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseUrl+"/api/v1/dataprime/query", bytes.NewReader(payload))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to execute request: %w", err)
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || attempt == maxAttempts {
+			return resp, nil
+		}
+		delay := rateLimitDelay(resp.Header.Get("Retry-After"), time.Now(), attempt)
+		// A longer provider delay belongs to a later measurement. Never retry earlier than requested.
+		if delay > maxRateLimitWait {
+			return resp, nil
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+			return resp, nil
+		}
+		resp.Body.Close()
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func rateLimitDelay(header string, now time.Time, attempt int) time.Duration {
+	header = strings.TrimSpace(header)
+	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		if seconds > uint64(maxRateLimitWait/time.Second) {
+			return maxRateLimitWait + time.Second
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if retryAt, err := http.ParseTime(header); err == nil {
+		if retryAt.Before(now) {
+			return 0
+		}
+		return retryAt.Sub(now)
+	}
+	// Equal jitter spreads concurrent canaries over the upper half of each backoff window.
+	window := time.Second << (attempt - 1)
+	return window/2 + time.Duration(rand.Int63n(int64(window/2)))
 }
